@@ -17,6 +17,8 @@ final class CCSQuotaProviderTests: XCTestCase {
         network.protocolClasses = [CCSStub.self]
         CCSStub.paths = []
         CCSStub.refreshQueries = []
+        CCSStub.poolBody = nil
+        CCSStub.quotaExtra = ""
         let client = CCSQuotaClient(configuration: config, session: URLSession(configuration: network))
         let provider = CCSQuotaProvider(pool: "Animou", accounts: [second, account, unavailable], client: client, dashboardURL: config.dashboardURL)
         let snapshot = try await provider.fetchSnapshot()
@@ -118,11 +120,77 @@ final class CCSQuotaProviderTests: XCTestCase {
             }
         }
     }
+
+    func testPoolStatesAndResetGrantsShowPerAccount() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data(#"{"username":"test","password":"test"}"#.utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let one = CCSQuotaConfiguration.Account(email: "one@example.com", pool: "Animou", name: "One")
+        let two = CCSQuotaConfiguration.Account(email: "two@example.com", pool: "Animou", name: "Two")
+        let config = CCSQuotaConfiguration(dashboardURL: URL(string: "https://ccs.test")!,
+                                          credentialsFile: file.path, accounts: [one, two])
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [CCSStub.self]
+        let until = (Date().timeIntervalSince1970 + 3600) * 1000
+        CCSStub.poolBody = """
+        {"drainOrder":["one@example.com","two@example.com"],"states":[
+         {"accountId":"one@example.com","state":"available"},
+         {"accountId":"two@example.com","state":"cooling","cooldownUntil":\(until),"cooldownSource":"proxy"}]}
+        """
+        CCSStub.quotaExtra = #","resetGrants":{"eligible":true,"grants":[{"id":"launch-2610-fable","label":"New model launch: one Fable reset","resetsTotal":1,"resetsLeft":1,"endsAt":"2099-03-09T07:59:00.000Z","clears":["five_hour"],"usableNow":true,"paused":false,"givesBackWeekly":true},{"id":"full-reset-2611","label":"One full limit reset","resetsTotal":1,"resetsLeft":0,"clears":["five_hour","seven_day"],"usableNow":false,"paused":false,"givesBackWeekly":false}]}"#
+        defer { CCSStub.poolBody = nil; CCSStub.quotaExtra = "" }
+        let client = CCSQuotaClient(configuration: config, session: URLSession(configuration: network))
+        let provider = CCSQuotaProvider(pool: "Animou", accounts: [one, two], client: client,
+                                        dashboardURL: config.dashboardURL)
+        let snapshot = try await provider.fetchSnapshot()
+        let available = try XCTUnwrap(snapshot.windows.first { $0.id == "pool-available" })
+        XCTAssertEqual(available.detail, "1 / 2")
+        let states = snapshot.windows.filter { $0.id.hasSuffix(":state") }
+        XCTAssertEqual(states.map(\.group), ["One", "Two"])
+        XCTAssertEqual(states[0].detail, L10n.t("Available"))
+        XCTAssertTrue(states[1].detail?.hasPrefix(L10n.t("Cooling down") + " · ") == true)
+        let resets = snapshot.windows.filter { $0.id.contains(":reset-") }
+        // Spent grants are not listed.
+        XCTAssertEqual(resets.map(\.label), [L10n.t("Fable reset"), L10n.t("Fable reset")])
+        XCTAssertTrue(resets[0].detail?.hasPrefix("1 / 1 · ") == true)
+    }
+
+    func testPoolInfoWithoutStatesKeepsOrderOnly() throws {
+        let info = try CCSPoolInfo.parse(Data(#"{"drainOrder":["a@example.com"]}"#.utf8))
+        XCTAssertEqual(info.order, ["a@example.com"])
+        XCTAssertTrue(info.states.isEmpty)
+        let mixed = try CCSPoolInfo.parse(Data(#"{"drainOrder":[],"states":[{"accountId":"a","state":"paused","cooldownUntil":5},{"accountId":"b","state":"weird"},{"accountId":"c","state":"cooling"}]}"#.utf8))
+        XCTAssertEqual(mixed.states["a"], CCSAccountState(kind: .paused, cooldownUntil: nil))
+        XCTAssertNil(mixed.states["b"])
+        XCTAssertEqual(mixed.states["c"]?.text(now: Date()), L10n.t("Cooling down"))
+    }
+
+    func testMalformedResetGrantsNeverHideTheQuota() throws {
+        let data = Data(#"{"success":true,"accountId":"one@example.com","lastUpdated":1760000000000,"windows":[{"rateLimitType":"five_hour","label":"Session","usedPercent":10,"resetAt":null}],"resetGrants":{"eligible":"yes"}}"#.utf8)
+        let reading = try CCSQuotaReading.parse(data, expectedAccount: "one@example.com")
+        XCTAssertEqual(reading.windows.map(\.id), ["five_hour"])
+        XCTAssertNil(reading.resetGrants)
+    }
+
+    func testResetGrantLabelsAndExpiry() throws {
+        let json = #"{"eligible":true,"grants":[{"id":"full","label":"One full limit reset","resetsTotal":1,"resetsLeft":1,"endsAt":"2026-12-10T22:00:00.000Z","clears":["five_hour","seven_day"],"usableNow":false},{"id":"old","label":"Expired","resetsTotal":1,"resetsLeft":1,"endsAt":"2026-01-01T00:00:00.000Z","clears":[],"usableNow":true}]}"#
+        let grants = try JSONDecoder().decode(CCSResetGrants.self, from: Data(json.utf8))
+        let now = ISO8601DateFormatter().date(from: "2026-12-07T18:00:00Z")!
+        let rows = grants.windows(now: now)
+        XCTAssertEqual(rows.map(\.label), [L10n.t("Full limit reset")])
+        XCTAssertTrue(rows[0].detail?.hasSuffix(" · " + L10n.t("Unavailable")) == true)
+        let ineligible = try JSONDecoder().decode(CCSResetGrants.self, from: Data(#"{"eligible":false,"grants":[]}"#.utf8))
+        XCTAssertTrue(ineligible.windows(now: now).isEmpty)
+    }
 }
 
 private final class CCSStub: URLProtocol, @unchecked Sendable {
     static var paths: [String] = []
     static var refreshQueries: [String] = []
+    /// Replaces the accounts/claude reply when set.
+    static var poolBody: String?
+    /// Extra JSON members appended to every successful quota reply.
+    static var quotaExtra = ""
     private static let lock = NSLock()
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -135,7 +203,7 @@ private final class CCSStub: URLProtocol, @unchecked Sendable {
         if request.url!.path == "/api/auth/login" {
             body = #"{"success":true}"#
         } else if request.url!.path == "/api/cliproxy/auth/accounts/claude" {
-            body = #"{"drainOrder":["one@example.com","two@example.com"]}"#
+            body = Self.poolBody ?? #"{"drainOrder":["one@example.com","two@example.com"]}"#
         } else if request.url!.lastPathComponent == "account-history" {
             body = #"{"accounts":[{"accountId":"one@example.com","firstRecordedAt":"2026-10-11T00:00:00Z","lastRecordedAt":"2026-10-11T01:00:00Z","days":[{"day":"2026-10-11","tokens":120,"cost":0.2,"requests":2}]},{"accountId":"unrelated@example.com","firstRecordedAt":"2026-10-11T00:00:00Z","lastRecordedAt":"2026-10-11T01:00:00Z","days":[{"day":"2026-10-11","tokens":999,"cost":99,"requests":99}]}]}"#
         } else if request.url!.lastPathComponent == "missing@example.com" {
@@ -144,7 +212,7 @@ private final class CCSStub: URLProtocol, @unchecked Sendable {
             body = """
             {"success":true,"accountId":"\(request.url!.lastPathComponent)","lastUpdated":\(Date().timeIntervalSince1970 * 1000),
              "windows":[{"rateLimitType":"five_hour","label":"Session limit","usedPercent":\(request.url!.lastPathComponent == "two@example.com" ? 75 : 25),"resetAt":"2026-10-12T00:00:00.000Z"},
-                        {"rateLimitType":"seven_day","label":"Weekly limit","usedPercent":70,"resetAt":"2026-10-16T00:00:00Z"}]}
+                        {"rateLimitType":"seven_day","label":"Weekly limit","usedPercent":70,"resetAt":"2026-10-16T00:00:00Z"}]\(Self.quotaExtra)}
             """
         }
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,

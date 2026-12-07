@@ -60,7 +60,7 @@ actor CCSQuotaClient {
     private let redirects = CCSNoRedirects()
     private var loginTask: Task<Void, Error>?
     private var historyCache: (date: Date, accounts: [CCSUsageSummary])?
-    private var orderCache: [String]?
+    private var poolCache: CCSPoolInfo?
     private var authenticated = false
     private var loginRetryAfter = Date.distantPast
     private var cache: [String: (date: Date, data: Data)] = [:]
@@ -125,17 +125,19 @@ actor CCSQuotaClient {
         return accounts
     }
 
-    func drainOrder() async -> [String]? {
+    /// Drain order plus each account's live state (available / cooling / paused).
+    func poolInfo() async -> CCSPoolInfo? {
         do {
             try await login()
-            struct Reply: Decodable { let drainOrder: [String] }
             let data = try await request(URLRequest(url: configuration.dashboardURL
                 .appendingPathComponent("api/cliproxy/auth/accounts/claude")))
-            orderCache = try JSONDecoder().decode(Reply.self, from: data).drainOrder
+            poolCache = try CCSPoolInfo.parse(data)
         } catch {
-            // Keep the last known order during a dashboard outage.
+            // Keep the last known order during a dashboard outage, but never a
+            // stale cooldown: an old "cooling" would outlive the real one.
+            poolCache = poolCache.map { CCSPoolInfo(order: $0.order, states: [:]) }
         }
-        return orderCache
+        return poolCache
     }
 
     func quota(for email: String, freshness: UsageFreshness) async throws -> Data {
@@ -169,6 +171,7 @@ struct CCSQuotaReading {
     let windows: [LimitWindow]
     let updatedAt: Date
     let plan: CCSPlan?
+    var resetGrants: CCSResetGrants? = nil
 
     static func parse(_ data: Data, expectedAccount: String) throws -> Self {
         struct Reply: Decodable {
@@ -186,6 +189,8 @@ struct CCSQuotaReading {
             let credits: CCSCredits?
             let cloudCredits: CCSCloudCredits?
             let plan: CCSPlan?
+            /// Lenient: an unexpected grant shape must not hide the account's quota.
+            let resetGrants: CCSLenient<CCSResetGrants>?
             let accountId: String?
             let windows: [Window]?
             let lastUpdated: Double?
@@ -222,7 +227,8 @@ struct CCSQuotaReading {
         }
         windows += reply.credits?.windows ?? []
         windows += reply.cloudCredits?.windows(now: Date()) ?? []
-        return Self(windows: windows, updatedAt: Date(timeIntervalSince1970: updated / 1000), plan: reply.plan)
+        return Self(windows: windows, updatedAt: Date(timeIntervalSince1970: updated / 1000), plan: reply.plan,
+                    resetGrants: reply.resetGrants?.value)
     }
 }
 
@@ -247,7 +253,8 @@ struct CCSQuotaProvider: UsageProvider {
     }
 
     func fetchSnapshot(freshness: UsageFreshness) async throws -> ProviderSnapshot {
-        let order = await client.drainOrder()
+        let poolInfo = await client.poolInfo()
+        let order = poolInfo?.order
         let accounts = accounts.enumerated().sorted { left, right in
             let a = order?.firstIndex(of: left.element.email) ?? Int.max
             let b = order?.firstIndex(of: right.element.email) ?? Int.max
@@ -273,6 +280,10 @@ struct CCSQuotaProvider: UsageProvider {
             let account = accounts[index]
             let stale = reading.map { Date().timeIntervalSince($0.updatedAt) > 15 * 60 } ?? false
             let title = account.name + (stale ? " · " + L10n.t("Stale") : "")
+            if let state = poolInfo?.states[account.email] {
+                windows.append(LimitWindow(id: account.id + ":state", group: title,
+                                           label: L10n.t("Status"), detail: state.text(now: Date())))
+            }
             if let plan = reading?.plan?.label {
                 windows.append(LimitWindow(id: account.id + ":plan", group: title,
                                            label: L10n.t("Plan"), detail: plan))
@@ -289,6 +300,10 @@ struct CCSQuotaProvider: UsageProvider {
                 LimitWindow(id: account.id + ":" + window.id, group: title, label: window.label,
                             usedFraction: window.usedFraction, detail: window.detail, resetsAt: window.resetsAt,
                             duration: window.duration)
+            }
+            windows += (reading?.resetGrants?.windows ?? []).map { window in
+                LimitWindow(id: account.id + ":" + window.id, group: title, label: window.label,
+                            detail: window.detail)
             }
             if let usage = history?.first(where: { $0.accountId == account.email }) {
                 let detail = UsageFormat.tokens(usage.tokens) + " tok · " + usage.costText
@@ -313,6 +328,13 @@ struct CCSQuotaProvider: UsageProvider {
         windows.insert(LimitWindow(id: "pool-coverage", group: L10n.t("Pool estimate"),
                                    label: L10n.t("Known session quotas"),
                                    detail: "\(sessions.count) / \(accounts.count)"), at: 1)
+        if let states = poolInfo?.states, !states.isEmpty {
+            let known = accounts.compactMap { states[$0.email] }
+            let available = known.filter { $0.kind == .available }.count
+            windows.insert(LimitWindow(id: "pool-available", group: L10n.t("Pool estimate"),
+                                       label: L10n.t("Available accounts"),
+                                       detail: "\(available) / \(accounts.count)"), at: 2)
+        }
         return ProviderSnapshot(id: id, displayName: pool, glyph: glyph, fidelity: .official,
                                 status: .ok, windows: windows, headlineID: "pool", tokenUsage: usage?.chart,
                                 ccsUsage: usage)
@@ -437,4 +459,103 @@ struct CCSCloudCredits: Decodable {
         }
         return rows
     }
+}
+
+/// `GET /api/cliproxy/auth/accounts/claude`: drain order, plus per-account
+/// states on the homelab CCS fork (absent on older servers).
+struct CCSPoolInfo: Equatable {
+    let order: [String]
+    let states: [String: CCSAccountState]
+
+    static func parse(_ data: Data) throws -> Self {
+        struct Reply: Decodable {
+            struct State: Decodable {
+                let accountId: String
+                let state: String
+                let cooldownUntil: Double?
+            }
+            let drainOrder: [String]
+            let states: [State]?
+        }
+        let reply = try JSONDecoder().decode(Reply.self, from: data)
+        var states: [String: CCSAccountState] = [:]
+        for item in reply.states ?? [] {
+            let kind: CCSAccountState.Kind
+            switch item.state {
+            case "available": kind = .available
+            case "cooling": kind = .cooling
+            case "paused": kind = .paused
+            default: continue
+            }
+            let until = item.cooldownUntil.flatMap { $0.isFinite && $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil }
+            states[item.accountId] = CCSAccountState(kind: kind, cooldownUntil: kind == .cooling ? until : nil)
+        }
+        return Self(order: reply.drainOrder, states: states)
+    }
+}
+
+struct CCSAccountState: Equatable {
+    enum Kind: Equatable { case available, cooling, paused }
+    let kind: Kind
+    let cooldownUntil: Date?
+
+    func text(now: Date) -> String {
+        switch kind {
+        case .available: return L10n.t("Available")
+        case .paused: return L10n.t("Paused")
+        case .cooling:
+            guard let until = cooldownUntil, until > now else { return L10n.t("Cooling down") }
+            return L10n.t("Cooling down") + " · " + L10n.t("until") + " " + CCSDates.short(until, now: now)
+        }
+    }
+}
+
+enum CCSDates {
+    /// Clock time today, date and time otherwise.
+    static func short(_ date: Date, now: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = L10n.locale
+        formatter.setLocalizedDateFormatFromTemplate(
+            Calendar.current.isDate(date, inSameDayAs: now) ? "jmm" : "dMMMjmm")
+        return formatter.string(from: date)
+    }
+}
+
+/// Limit-reset grants ("Réinitialisation de la limite"), read-only.
+struct CCSResetGrants: Decodable {
+    struct Grant: Decodable {
+        let id: String
+        let label: String
+        let resetsTotal: Int
+        let resetsLeft: Int
+        let endsAt: String?
+        let clears: [String]
+        let usableNow: Bool
+    }
+    let eligible: Bool
+    let grants: [Grant]
+
+    var windows: [LimitWindow] { windows(now: Date()) }
+
+    func windows(now: Date) -> [LimitWindow] {
+        guard eligible else { return [] }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return grants.compactMap { grant in
+            let expiry = grant.endsAt.flatMap { iso.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }
+            guard grant.resetsLeft > 0, expiry.map({ $0 > now }) ?? true else { return nil }
+            let label = grant.label.localizedCaseInsensitiveContains("fable") ? L10n.t("Fable reset")
+                : grant.clears.contains("seven_day") ? L10n.t("Full limit reset") : L10n.t("Limit reset")
+            var detail = "\(grant.resetsLeft) / \(max(grant.resetsTotal, grant.resetsLeft))"
+            if let expiry { detail += " · " + L10n.t("expires") + " " + CCSDates.short(expiry, now: now) }
+            if !grant.usableNow { detail += " · " + L10n.t("Unavailable") }
+            return LimitWindow(id: "reset-" + grant.id, label: label, detail: detail)
+        }
+    }
+}
+
+/// Decodes to nil instead of failing the enclosing value.
+struct CCSLenient<Value: Decodable>: Decodable {
+    let value: Value?
+    init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
 }
