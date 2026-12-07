@@ -152,7 +152,7 @@ final class CCSQuotaProviderTests: XCTestCase {
         let resets = snapshot.windows.filter { $0.id.contains(":reset-") }
         // Spent grants are not listed.
         XCTAssertEqual(resets.map(\.label), [L10n.t("Fable reset"), L10n.t("Fable reset")])
-        XCTAssertTrue(resets[0].detail?.hasPrefix("1 / 1 · ") == true)
+        XCTAssertTrue(resets[0].detail?.hasPrefix(L10n.t("expires") + " ") == true)
     }
 
     func testPoolInfoWithoutStatesKeepsOrderOnly() throws {

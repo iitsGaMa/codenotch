@@ -73702,7 +73702,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "expire le"
+            "value": "expire"
           }
         }
       }
@@ -73712,7 +73712,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Réinitialisation Fable"
+            "value": "Reset Fable"
           }
         }
       }
@@ -73722,7 +73722,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Réinitialisation complète"
+            "value": "Reset complet"
           }
         }
       }
@@ -73732,7 +73732,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Réinitialisation de la limite"
+            "value": "Reset de limite"
           }
         }
       }

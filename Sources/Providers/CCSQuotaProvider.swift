@@ -515,9 +515,13 @@ enum CCSDates {
     static func short(_ date: Date, now: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = L10n.locale
-        formatter.setLocalizedDateFormatFromTemplate(
-            Calendar.current.isDate(date, inSameDayAs: now) ? "jmm" : "dMMMjmm")
-        return formatter.string(from: date)
+        formatter.setLocalizedDateFormatFromTemplate("jmm")
+        let time = formatter.string(from: date)
+        guard !Calendar.current.isDate(date, inSameDayAs: now) else { return time }
+        // Day and time joined by a space: the localized "dMMMjmm" adds words
+        // ("le … à …") that overflow a tooltip row.
+        formatter.setLocalizedDateFormatFromTemplate("dMMM")
+        return formatter.string(from: date) + " " + time
     }
 }
 
@@ -546,9 +550,12 @@ struct CCSResetGrants: Decodable {
             guard grant.resetsLeft > 0, expiry.map({ $0 > now }) ?? true else { return nil }
             let label = grant.label.localizedCaseInsensitiveContains("fable") ? L10n.t("Fable reset")
                 : grant.clears.contains("seven_day") ? L10n.t("Full limit reset") : L10n.t("Limit reset")
-            var detail = "\(grant.resetsLeft) / \(max(grant.resetsTotal, grant.resetsLeft))"
-            if let expiry { detail += " · " + L10n.t("expires") + " " + CCSDates.short(expiry, now: now) }
-            if !grant.usableNow { detail += " · " + L10n.t("Unavailable") }
+            // Short enough for one tooltip row: the count only when there is more than one.
+            let total = max(grant.resetsTotal, grant.resetsLeft)
+            var parts = total > 1 ? ["\(grant.resetsLeft)/\(total)"] : []
+            if let expiry { parts.append(L10n.t("expires") + " " + CCSDates.short(expiry, now: now)) }
+            if !grant.usableNow { parts.append(L10n.t("Unavailable")) }
+            let detail = parts.joined(separator: " · ")
             return LimitWindow(id: "reset-" + grant.id, label: label, detail: detail)
         }
     }
