@@ -35,7 +35,8 @@ struct CCSQuotaConfiguration: Decodable {
             for account in config.accounts where !pools.contains(account.pool) { pools.append(account.pool) }
             return pools.map { pool in
                 CCSQuotaProvider(pool: pool, accounts: config.accounts.filter { $0.pool == pool },
-                                 client: client, dashboardURL: config.dashboardURL)
+                                 client: client, dashboardURL: config.dashboardURL,
+                                 configured: config.accounts, poolNames: pools)
             }
         } catch {
             Log.usage.error("CCS configuration could not be loaded; check ~/.config/codenotch/ccs.json")
@@ -135,7 +136,7 @@ actor CCSQuotaClient {
         } catch {
             // Keep the last known order during a dashboard outage, but never a
             // stale cooldown: an old "cooling" would outlive the real one.
-            poolCache = poolCache.map { CCSPoolInfo(order: $0.order, states: [:]) }
+            poolCache = poolCache.map { CCSPoolInfo(order: $0.order, states: [:], accounts: $0.accounts) }
         }
         return poolCache
     }
@@ -237,7 +238,40 @@ struct CCSQuotaProvider: UsageProvider {
     let accounts: [CCSQuotaConfiguration.Account]
     let client: CCSQuotaClient
     let dashboardURL: URL
+    /// Every configured account and pool name: membership follows the prefix CCS
+    /// reports, so an account can show up in a pool other than its configured one.
+    var configured: [CCSQuotaConfiguration.Account] = []
+    var poolNames: [String] = []
     var id: String { "ccs-pool-" + pool.lowercased() }
+
+    struct Member {
+        let account: CCSQuotaConfiguration.Account
+        /// The proxy never routes this pool's requests to it (no prefix, or one no pool uses).
+        let outsidePool: Bool
+    }
+
+    /// The pool's accounts. A pool is the model prefix of the same name: CLIProxy routes
+    /// `animou/<model>` to the credentials whose prefix is `animou`. An account without a
+    /// known prefix stays in its configured pool, flagged, rather than disappearing.
+    /// Falls back to the configured list when CCS does not report prefixes.
+    func members(_ info: CCSPoolInfo?) -> [Member] {
+        guard let remote = info?.accounts else {
+            return accounts.map { Member(account: $0, outsidePool: false) }
+        }
+        let own = pool.lowercased()
+        let pools = Set((poolNames.isEmpty ? [pool] : poolNames).map { $0.lowercased() })
+        let known = configured + accounts
+        return remote.compactMap { item in
+            let entry = known.first { $0.email.lowercased() == item.email.lowercased() }
+            let account = CCSQuotaConfiguration.Account(email: item.email, pool: entry?.pool ?? pool,
+                                                        name: entry?.name ?? item.nickname ?? item.email)
+            if let prefix = item.prefix?.lowercased(), pools.contains(prefix) {
+                return prefix == own ? Member(account: account, outsidePool: false) : nil
+            }
+            let home = entry?.pool ?? poolNames.first ?? pool
+            return home.lowercased() == own ? Member(account: account, outsidePool: true) : nil
+        }
+    }
     var displayName: String { pool }
     var glyph: ProviderGlyph { .claude }
 
@@ -255,11 +289,13 @@ struct CCSQuotaProvider: UsageProvider {
     func fetchSnapshot(freshness: UsageFreshness) async throws -> ProviderSnapshot {
         let poolInfo = await client.poolInfo()
         let order = poolInfo?.order
-        let accounts = accounts.enumerated().sorted { left, right in
-            let a = order?.firstIndex(of: left.element.email) ?? Int.max
-            let b = order?.firstIndex(of: right.element.email) ?? Int.max
+        let poolMembers = members(poolInfo).enumerated().sorted { left, right in
+            let a = order?.firstIndex(of: left.element.account.email) ?? Int.max
+            let b = order?.firstIndex(of: right.element.account.email) ?? Int.max
             return a == b ? left.offset < right.offset : a < b
         }.map(\.element)
+        let accounts = poolMembers.map(\.account)
+        let pooled = Set(poolMembers.filter { !$0.outsidePool }.map(\.account.email))
         // Fetch concurrently so one slow account cannot hold up the whole pool.
         let readings = await withTaskGroup(of: (Int, CCSQuotaReading?).self) { group in
             for (index, account) in accounts.enumerated() {
@@ -283,6 +319,10 @@ struct CCSQuotaProvider: UsageProvider {
             if let state = poolInfo?.states[account.email] {
                 windows.append(LimitWindow(id: account.id + ":state", group: title,
                                            label: L10n.t("Status"), detail: state.text(now: Date())))
+            }
+            if !pooled.contains(account.email) {
+                windows.append(LimitWindow(id: account.id + ":pool", group: title,
+                                           label: L10n.t("Pool"), detail: L10n.t("Outside the pool")))
             }
             if let plan = reading?.plan?.label {
                 windows.append(LimitWindow(id: account.id + ":plan", group: title,
@@ -314,10 +354,11 @@ struct CCSQuotaProvider: UsageProvider {
                                            label: L10n.t("History"), detail: L10n.t("Unavailable")))
             }
         }
-        let members = history?.filter { item in accounts.contains { $0.email == item.accountId } }
-        let usage = members.flatMap { CCSUsageSummary.pool($0) }
+        let recorded = history?.filter { item in pooled.contains(item.accountId) }
+        let usage = recorded.flatMap { CCSUsageSummary.pool($0) }
         // Equal-weight session average: an indicator, not a shared token budget.
-        let sessions = readings.compactMap { _, reading -> Double? in
+        let sessions = readings.compactMap { index, reading -> Double? in
+            guard pooled.contains(accounts[index].email) else { return nil }
             guard let reading, Date().timeIntervalSince(reading.updatedAt) <= 15 * 60 else { return nil }
             return reading.windows.first(where: { $0.id == "five_hour" })?.usedFraction.map { min(1, max(0, $0)) }
         }
@@ -327,13 +368,13 @@ struct CCSQuotaProvider: UsageProvider {
                                    detail: average == nil ? L10n.t("Unavailable") : nil), at: 0)
         windows.insert(LimitWindow(id: "pool-coverage", group: L10n.t("Pool estimate"),
                                    label: L10n.t("Known session quotas"),
-                                   detail: "\(sessions.count) / \(accounts.count)"), at: 1)
+                                   detail: "\(sessions.count) / \(pooled.count)"), at: 1)
         if let states = poolInfo?.states, !states.isEmpty {
-            let known = accounts.compactMap { states[$0.email] }
+            let known = pooled.compactMap { states[$0] }
             let available = known.filter { $0.kind == .available }.count
             windows.insert(LimitWindow(id: "pool-available", group: L10n.t("Pool estimate"),
                                        label: L10n.t("Available accounts"),
-                                       detail: "\(available) / \(accounts.count)"), at: 2)
+                                       detail: "\(available) / \(pooled.count)"), at: 2)
         }
         return ProviderSnapshot(id: id, displayName: pool, glyph: glyph, fidelity: .official,
                                 status: .ok, windows: windows, headlineID: "pool", tokenUsage: usage?.chart,
@@ -464,8 +505,16 @@ struct CCSCloudCredits: Decodable {
 /// `GET /api/cliproxy/auth/accounts/claude`: drain order, plus per-account
 /// states on the homelab CCS fork (absent on older servers).
 struct CCSPoolInfo: Equatable {
+    struct Account: Equatable {
+        let email: String
+        let nickname: String?
+        /// Model prefix routing to this account; nil when it has none.
+        let prefix: String?
+    }
     let order: [String]
     let states: [String: CCSAccountState]
+    /// nil when CCS does not report prefixes (before the homelab fork's 2026-12-10 build).
+    var accounts: [Account]? = nil
 
     static func parse(_ data: Data) throws -> Self {
         struct Reply: Decodable {
@@ -474,10 +523,33 @@ struct CCSPoolInfo: Equatable {
                 let state: String
                 let cooldownUntil: Double?
             }
+            struct Account: Decodable {
+                let id: String
+                let email: String?
+                let nickname: String?
+                let prefix: String?
+                /// A missing key means an older CCS; an explicit null means no prefix.
+                let reportsPrefix: Bool
+                enum CodingKeys: String, CodingKey { case id, email, nickname, prefix }
+                init(from decoder: Decoder) throws {
+                    let container = try decoder.container(keyedBy: CodingKeys.self)
+                    id = try container.decode(String.self, forKey: .id)
+                    email = try container.decodeIfPresent(String.self, forKey: .email)
+                    nickname = try container.decodeIfPresent(String.self, forKey: .nickname)
+                    reportsPrefix = container.contains(.prefix)
+                    prefix = (try? container.decodeIfPresent(String.self, forKey: .prefix)) ?? nil
+                }
+            }
             let drainOrder: [String]
             let states: [State]?
+            let accounts: [Account]?
         }
         let reply = try JSONDecoder().decode(Reply.self, from: data)
+        let accounts = reply.accounts.flatMap { items in
+            items.allSatisfy(\.reportsPrefix)
+                ? items.map { Account(email: $0.email ?? $0.id, nickname: $0.nickname, prefix: $0.prefix) }
+                : nil
+        }
         var states: [String: CCSAccountState] = [:]
         for item in reply.states ?? [] {
             let kind: CCSAccountState.Kind
@@ -490,7 +562,7 @@ struct CCSPoolInfo: Equatable {
             let until = item.cooldownUntil.flatMap { $0.isFinite && $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil }
             states[item.accountId] = CCSAccountState(kind: kind, cooldownUntil: kind == .cooling ? until : nil)
         }
-        return Self(order: reply.drainOrder, states: states)
+        return Self(order: reply.drainOrder, states: states, accounts: accounts)
     }
 }
 

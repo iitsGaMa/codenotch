@@ -73747,6 +73747,26 @@
         }
       }
     },
+    "Outside the pool": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hors pool"
+          }
+        }
+      }
+    },
+    "Pool": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pool"
+          }
+        }
+      }
+    },
     "Stale": {
       "localizations": {
         "fr": {

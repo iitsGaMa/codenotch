@@ -182,6 +182,77 @@ final class CCSQuotaProviderTests: XCTestCase {
         let ineligible = try JSONDecoder().decode(CCSResetGrants.self, from: Data(#"{"eligible":false,"grants":[]}"#.utf8))
         XCTAssertTrue(ineligible.windows(now: now).isEmpty)
     }
+
+    func testPoolInfoReadsPrefixesOnlyWhenEveryAccountReportsOne() throws {
+        let full = try CCSPoolInfo.parse(Data(#"""
+        {"drainOrder":[],"accounts":[{"id":"one@example.com","email":"one@example.com","nickname":"one","prefix":"animou"},
+                                     {"id":"two@example.com","email":"two@example.com","prefix":null}]}
+        """#.utf8))
+        XCTAssertEqual(full.accounts, [
+            .init(email: "one@example.com", nickname: "one", prefix: "animou"),
+            .init(email: "two@example.com", nickname: nil, prefix: nil),
+        ])
+        let older = try CCSPoolInfo.parse(Data(#"{"drainOrder":[],"accounts":[{"id":"one@example.com"}]}"#.utf8))
+        XCTAssertNil(older.accounts)
+        XCTAssertNil(try CCSPoolInfo.parse(Data(#"{"drainOrder":[]}"#.utf8)).accounts)
+    }
+
+    func testMembersFollowTheReportedPrefixAndFlagAccountsWithoutOne() {
+        let one = CCSQuotaConfiguration.Account(email: "one@example.com", pool: "Animou", name: "One")
+        let moved = CCSQuotaConfiguration.Account(email: "moved@example.com", pool: "Dotsafe", name: "Moved")
+        let bare = CCSQuotaConfiguration.Account(email: "bare@example.com", pool: "Animou", name: "Bare")
+        let configured = [one, moved, bare]
+        let client = CCSQuotaClient(configuration: CCSQuotaConfiguration(
+            dashboardURL: URL(string: "https://ccs.test")!, credentialsFile: "/dev/null", accounts: configured))
+        func provider(_ pool: String) -> CCSQuotaProvider {
+            CCSQuotaProvider(pool: pool, accounts: configured.filter { $0.pool == pool }, client: client,
+                             dashboardURL: URL(string: "https://ccs.test")!, configured: configured,
+                             poolNames: ["Animou", "Dotsafe"])
+        }
+        let info = CCSPoolInfo(order: [], states: [:], accounts: [
+            .init(email: "one@example.com", nickname: "one", prefix: "animou"),
+            .init(email: "moved@example.com", nickname: "moved", prefix: "animou"),
+            .init(email: "bare@example.com", nickname: "bare", prefix: nil),
+            .init(email: "new@example.com", nickname: "fresh", prefix: "dotsafe"),
+            .init(email: "stray@example.com", nickname: "stray", prefix: "other"),
+        ])
+        let animou = provider("Animou").members(info)
+        XCTAssertEqual(animou.map(\.account.name), ["One", "Moved", "Bare", "stray"])
+        XCTAssertEqual(animou.map(\.outsidePool), [false, false, true, true])
+        XCTAssertEqual(provider("Dotsafe").members(info).map(\.account.name), ["fresh"])
+        // Without prefixes (older CCS), the configured split stays.
+        XCTAssertEqual(provider("Dotsafe").members(CCSPoolInfo(order: [], states: [:])).map(\.account.name), ["Moved"])
+    }
+
+    @MainActor
+    func testAnAccountWithoutPrefixIsShownOutsideThePoolAndNotCounted() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data(#"{"username":"test","password":"test"}"#.utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let one = CCSQuotaConfiguration.Account(email: "one@example.com", pool: "Animou", name: "One")
+        let two = CCSQuotaConfiguration.Account(email: "two@example.com", pool: "Animou", name: "Two")
+        let config = CCSQuotaConfiguration(dashboardURL: URL(string: "https://ccs.test")!,
+                                          credentialsFile: file.path, accounts: [one, two])
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [CCSStub.self]
+        CCSStub.poolBody = #"""
+        {"drainOrder":["one@example.com"],
+         "accounts":[{"id":"one@example.com","email":"one@example.com","prefix":"animou"},
+                     {"id":"two@example.com","email":"two@example.com","prefix":null}],
+         "states":[{"accountId":"one@example.com","state":"available"},{"accountId":"two@example.com","state":"available"}]}
+        """#
+        defer { CCSStub.poolBody = nil }
+        let client = CCSQuotaClient(configuration: config, session: URLSession(configuration: network))
+        let provider = CCSQuotaProvider(pool: "Animou", accounts: [one, two], client: client,
+                                        dashboardURL: config.dashboardURL, configured: [one, two], poolNames: ["Animou"])
+        let snapshot = try await provider.fetchSnapshot()
+        let outside = snapshot.windows.filter { $0.label == L10n.t("Pool") }
+        XCTAssertEqual(outside.map(\.group), ["Two"])
+        XCTAssertEqual(outside.first?.detail, L10n.t("Outside the pool"))
+        XCTAssertEqual(snapshot.windows.first { $0.id == "pool-available" }?.detail, "1 / 1")
+        XCTAssertEqual(snapshot.windows.first { $0.id == "pool-coverage" }?.detail, "1 / 1")
+        XCTAssertEqual(snapshot.usedFraction, 0.25)
+    }
 }
 
 private final class CCSStub: URLProtocol, @unchecked Sendable {
